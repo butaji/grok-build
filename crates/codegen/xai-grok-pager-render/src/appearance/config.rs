@@ -393,7 +393,7 @@ pub struct AnimationConfig {
 impl Default for AnimationConfig {
     fn default() -> Self {
         Self {
-            fps: 30,
+            fps: 60,
             wave_rows: 32,
             show_fps: false,
         }
@@ -1090,7 +1090,7 @@ pub struct RawAnimationConfig {
 impl Default for RawAnimationConfig {
     fn default() -> Self {
         Self {
-            fps: 30,
+            fps: 60,
             wave_rows: 32,
             show_fps: false,
         }

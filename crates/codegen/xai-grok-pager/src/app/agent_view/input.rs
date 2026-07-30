@@ -147,6 +147,16 @@ impl AgentView {
             && !self.modal_owns_input()
             && self.jump_state.is_none()
     }
+
+    /// Whether delete-key input is guaranteed to be a no-op for the ordinary
+    /// prompt. Terminal key repeat can enqueue empty-field Backspace events
+    /// faster than the renderer drains them, starving the event loop.
+    pub(crate) fn empty_normal_prompt_ignores_delete(&self) -> bool {
+        self.prompt_input_mode == PromptInputMode::Normal
+            && self.is_empty_focused_prompt()
+            && self.prompt.images.is_empty()
+            && self.prompt.textarea.selection_range().is_none()
+    }
     pub(crate) fn workflow_runs_newest_first(
         &self,
     ) -> Vec<&crate::views::workflows::WorkflowRunSnapshot> {

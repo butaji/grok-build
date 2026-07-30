@@ -5599,7 +5599,7 @@ pub(crate) mod tests {
         test_support::install_counting_hook();
         crate::memory_release::run_deferred_release();
         let (frame_tx, _frame_rx) =
-            std::sync::mpsc::channel::<crate::render::draw::WriterPayload>();
+            tokio::sync::mpsc::channel::<crate::render::draw::WriterPayload>(16);
         let writer =
             crate::render::draw::TermWriter::new(frame_tx, crate::render::draw::WriterSync::new())
                 .expect("single test writer");

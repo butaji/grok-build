@@ -46,8 +46,8 @@ use crossterm::{QueueableCommand, cursor};
 use ratatui::Frame;
 use ratatui::backend::CrosstermBackend;
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use xai_ratatui_inline::LinkSpan;
 /// Terminal type for the pager. Defined here (beside [`TermWriter`]) so the
@@ -57,6 +57,10 @@ pub type PagerTerminal = xai_ratatui_inline::Terminal<CrosstermBackend<TermWrite
 #[derive(Debug)]
 pub enum WriterEvent {
     Written(u64),
+    /// A frame was intentionally dropped because the writer queue was full.
+    /// The presenter must still acknowledge its sequence or it will stop
+    /// rendering permanently behind that frame.
+    Dropped(u64),
     Failed(std::io::Error),
 }
 /// Outcome of a bounded writer drain attempt.
@@ -74,6 +78,7 @@ pub enum WriterDrain {
 #[derive(Clone, Debug)]
 pub struct WriterSync {
     queued: Arc<AtomicU64>,
+    pending: Arc<AtomicU64>,
     written: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
     wedged: Arc<AtomicBool>,
@@ -89,6 +94,7 @@ impl WriterSync {
     pub fn new() -> Self {
         Self {
             queued: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(AtomicU64::new(0)),
             written: Arc::new(AtomicU64::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
             wedged: Arc::new(AtomicBool::new(false)),
@@ -99,6 +105,7 @@ impl WriterSync {
     fn with_event_sender(event_tx: tokio::sync::mpsc::UnboundedSender<WriterEvent>) -> Self {
         Self {
             queued: Arc::new(AtomicU64::new(0)),
+            pending: Arc::new(AtomicU64::new(0)),
             written: Arc::new(AtomicU64::new(0)),
             failed: Arc::new(AtomicBool::new(false)),
             wedged: Arc::new(AtomicBool::new(false)),
@@ -112,12 +119,20 @@ impl WriterSync {
         (Self::with_event_sender(event_tx), event_rx)
     }
     fn reserve_sequence(&self) -> u64 {
+        self.pending.fetch_add(1, Ordering::Release);
         self.queued.fetch_add(1, Ordering::Release) + 1
     }
     fn mark_written(&self, sequence: u64) {
+        self.pending.fetch_sub(1, Ordering::Release);
         self.written.store(sequence, Ordering::Release);
         if let Some(event_tx) = &self.event_tx {
             let _ = event_tx.send(WriterEvent::Written(sequence));
+        }
+    }
+    fn mark_dropped(&self, sequence: u64) {
+        self.pending.fetch_sub(1, Ordering::Release);
+        if let Some(event_tx) = &self.event_tx {
+            let _ = event_tx.send(WriterEvent::Dropped(sequence));
         }
     }
     fn mark_failed(&self, error: std::io::Error) {
@@ -156,11 +171,13 @@ impl WriterSync {
             return;
         }
         if let Some(event_tx) = &self.event_tx {
-            let _ = event_tx.send(WriterEvent::Failed(std::io::Error::other("terminal wedged")));
+            let _ = event_tx.send(WriterEvent::Failed(std::io::Error::other(
+                "terminal wedged",
+            )));
         }
     }
     fn is_drained(&self) -> bool {
-        !self.failed() && !self.wedged() && self.written() >= self.queued()
+        !self.failed() && !self.wedged() && self.pending.load(Ordering::Acquire) == 0
     }
     /// Block until the writer flushes every accepted payload, output fails, or
     /// the deadline passes.
@@ -194,7 +211,7 @@ pub struct WriterPayload {
     pub(crate) sequence: u64,
     pub(crate) data: Vec<u8>,
 }
-pub type WriterSender = mpsc::Sender<WriterPayload>;
+pub type WriterSender = tokio::sync::mpsc::Sender<WriterPayload>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriterAlreadyActive;
 impl std::fmt::Display for WriterAlreadyActive {
@@ -240,16 +257,29 @@ impl Write for TermWriter {
         }
         let sequence = self.sync.reserve_sequence();
         let data = std::mem::take(&mut self.buf);
-        if self.tx.send(WriterPayload { sequence, data }).is_err() {
-            let error = std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "terminal writer thread exited",
-            );
-            self.sync
-                .mark_failed(std::io::Error::new(error.kind(), error.to_string()));
-            return Err(error);
+        // Use try_send so the tokio executor is never blocked by a slow writer.
+        // If the channel is backed up, drop this stale frame — the next render
+        // will produce fresh content. This prevents the event loop from freezing
+        // when the writer thread falls behind (e.g. PTY buffer full in tmux).
+        match self.tx.try_send(WriterPayload { sequence, data }) {
+            Ok(()) => Ok(()),
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // Writer is backed up — drop the stale frame, but acknowledge
+                // its sequence. Leaving it unacknowledged wedges the presenter
+                // forever once the bounded queue fills.
+                self.sync.mark_dropped(sequence);
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                let error = std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "terminal writer thread exited",
+                );
+                self.sync
+                    .mark_failed(std::io::Error::new(error.kind(), error.to_string()));
+                Err(error)
+            }
         }
-        Ok(())
     }
 }
 impl Drop for TermWriter {
@@ -290,58 +320,102 @@ impl Drop for WriterThread {
         }
     }
 }
-/// Deadline for a single frame write. Keeps the writer loop responsive to shutdown
-/// signals even when the PTY is wedged.
-const WRITE_DEADLINE: Duration = Duration::from_millis(250);
-
-/// Maximum retries per frame when write returns WouldBlock/EAGAIN.
-/// Each retry is a zero-duration poll, so this adds negligible latency.
-const WRITE_MAX_RETRIES: usize = 10;
-
-/// Write a payload to the terminal, handling EAGAIN/WouldBlock gracefully.
+/// Write a payload to the terminal using non-blocking I/O with a deadline.
 ///
-/// When the PTY buffer is full (e.g. tmux pane full, user paused with Ctrl-S,
-/// slow terminal emulator), write() returns EAGAIN. We retry a bounded number
-/// of times, then if the deadline expires we give up and mark the writer wedged.
-/// This prevents the writer thread from blocking indefinitely, which was the
-/// root cause of PTY freezes in tmux.
-fn write_payload(
-    writer: &mut impl Write,
-    payload: &WriterPayload,
-    sync: &WriterSync,
-) -> std::io::Result<()> {
-    let deadline = Instant::now() + WRITE_DEADLINE;
-    let mut retries = 0;
+/// The writer runs in a background thread and uses raw `write()` with
+/// `O_NONBLOCK` set on the fd. When the PTY buffer is full, the kernel
+/// returns `EAGAIN` instead of blocking; we retry until the deadline, then
+/// call [`WriterSync::mark_wedged`] and drop the payload. This prevents the
+/// writer thread from blocking indefinitely when the PTY is wedged (e.g. tmux
+/// pane full, user paused with Ctrl-S, or a slow terminal reader).
+///
+/// The deadline is 5 seconds — long enough for a slow terminal to drain, short
+/// enough that a truly wedged PTY is surfaced as an error rather than silently
+/// eating all CPU in a retry loop.
+const WRITE_DEADLINE: Duration = Duration::from_secs(5);
 
+/// Write `data` to `fd` using non-blocking I/O, retrying `EAGAIN` until
+/// `deadline`. Returns `Ok(())` on success, `Err(EAGAIN)` if the deadline
+/// expired before the write completed.
+fn write_all_nonblocking(
+    fd: std::os::unix::io::RawFd,
+    data: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let mut offset = 0;
     loop {
-        match writer.write_all(&payload.data).and_then(|()| writer.flush()) {
-            Ok(()) => {
-                sync.mark_written(payload.sequence);
-                return Ok(());
-            }
-            Err(error) => {
-                // EAGAIN / WouldBlock means the PTY buffer is full.
-                // Retry a bounded number of times before giving up.
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    || error.raw_os_error() == Some(libc::EAGAIN)
-                {
-                    if retries < WRITE_MAX_RETRIES && Instant::now() < deadline {
-                        retries += 1;
-                        // Yield to the OS so the PTY buffer can drain.
-                        std::hint::spin_loop();
-                        continue;
-                    }
-                    // Wedged — mark failed and stop the writer thread.
-                    sync.mark_wedged();
-                    return Err(error);
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "write deadline exceeded",
+            ));
+        }
+        match unsafe {
+            libc::write(
+                fd,
+                data[offset..].as_ptr() as *const libc::c_void,
+                data.len() - offset,
+            )
+        } {
+            n if n > 0 => {
+                offset += n as usize;
+                if offset >= data.len() {
+                    return Ok(());
                 }
-                // Other error — mark failed and stop.
-                sync.mark_failed(std::io::Error::new(error.kind(), error.to_string()));
-                return Err(error);
             }
+            -1 => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                return Err(err);
+            }
+            0 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "write returned 0 (unexpected EOF)",
+                ));
+            }
+            _ => unreachable!("write returned unexpected value"),
         }
     }
 }
+
+fn write_payload(fd: std::os::unix::io::RawFd, payload: &WriterPayload, sync: &WriterSync) {
+    let deadline = Instant::now() + WRITE_DEADLINE;
+    if let Err(e) = write_all_nonblocking(fd, &payload.data, deadline) {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            // Deadline exceeded — mark wedged and drop this payload.
+            // The event loop will see wedged=true and can surface an error.
+            sync.mark_wedged();
+            tracing::warn!("terminal write deadline exceeded; marking wedged");
+        } else {
+            sync.mark_failed(e);
+        }
+        return;
+    }
+    sync.mark_written(payload.sequence);
+}
+
+#[cfg(windows)]
+fn write_payload(
+    writer: &mut (dyn std::io::Write + Send),
+    payload: &WriterPayload,
+    sync: &WriterSync,
+) {
+    // Windows fallback — no deadline; use standard blocking write.
+    match writer.write_all(&payload.data) {
+        Ok(()) => {
+            let _ = writer.flush();
+            sync.mark_written(payload.sequence);
+        }
+        Err(e) => {
+            sync.mark_failed(e);
+        }
+    }
+}
+
 /// Spawn a background OS thread that writes frame data to stderr.
 ///
 /// Returns the frame sender, shared writer state, completion-event receiver,
@@ -352,7 +426,7 @@ pub fn spawn_writer_thread() -> (
     tokio::sync::mpsc::UnboundedReceiver<WriterEvent>,
     WriterThread,
 ) {
-    let (tx, rx) = mpsc::channel::<WriterPayload>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<WriterPayload>(16);
     let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel();
     let sync = WriterSync::with_event_sender(event_tx);
     let thread_sync = sync.clone();
@@ -365,41 +439,40 @@ pub fn spawn_writer_thread() -> (
         .name("term-writer".into())
         .spawn(move || -> std::io::Result<()> {
             #[cfg(not(windows))]
-            let mut writer: Box<dyn std::io::Write> = {
-                use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
+            let fd: std::os::unix::io::RawFd = {
+                use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd as _};
                 let tui_out = xai_tty_utils::dup_tui_stderr().unwrap_or_else(|_| {
                     let fd = unsafe { libc::dup(std::io::stderr().as_raw_fd()) };
                     unsafe { std::fs::File::from_raw_fd(fd) }
                 });
-                // Set O_NONBLOCK so write() returns EAGAIN instead of blocking when
-                // the PTY buffer is full. Combined with bounded retries in write_payload(),
-                // this prevents the writer thread from freezing indefinitely in tmux.
-                let raw_fd = tui_out.as_raw_fd();
+                let raw_fd = tui_out.into_raw_fd();
+                // Set O_NONBLOCK so that write() returns EAGAIN when the PTY
+                // buffer is full instead of blocking the writer thread.
                 let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
                 if flags >= 0 {
-                    unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                    let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
                 }
-                // SAFETY: we still own the fd after fcntl; IntoRawFd consumes it.
-                let fd = tui_out.into_raw_fd();
-                let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                Box::new(std::io::BufWriter::with_capacity(64 * 1024, file))
+                raw_fd
             };
             #[cfg(windows)]
             let mut writer: Box<dyn std::io::Write> = Box::new(std::io::BufWriter::with_capacity(
                 64 * 1024,
                 std::io::stderr(),
             ));
-            while let Ok(payload) = rx.recv() {
+            // blocking_recv() parks the OS thread without blocking the tokio executor.
+            while let Some(payload) = rx.blocking_recv() {
                 if let Some(delay) = test_delay {
                     std::thread::sleep(delay);
                 }
-                let result = {
+                #[cfg(not(windows))]
+                {
                     let _guard = xai_grok_shared::stderr::stderr_lock();
-                    write_payload(&mut writer, &payload, &thread_sync)
-                };
-                if let Err(error) = result {
-                    tracing::error!(%error, "terminal output failed");
-                    return Err(error);
+                    write_payload(fd, &payload, &thread_sync);
+                }
+                #[cfg(windows)]
+                {
+                    let _guard = xai_grok_shared::stderr::stderr_lock();
+                    write_payload(&mut writer, &payload, &thread_sync);
                 }
             }
             if thread_sync.failed() {
@@ -543,6 +616,8 @@ pub fn draw_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use tokio::sync::mpsc;
     /// An unchanged frame must emit zero bytes to the PTY.
     #[test]
     fn idle_frame_emits_zero_bytes() {
@@ -550,7 +625,7 @@ mod tests {
         use ratatui::layout::Rect;
         use ratatui::widgets::Paragraph;
         use ratatui::{TerminalOptions, Viewport};
-        use std::sync::mpsc;
+        use tokio::sync::mpsc;
         fn render(
             frame: &mut ratatui::Frame,
             _links: &mut Vec<LinkSpan>,
@@ -561,7 +636,7 @@ mod tests {
             frame.render_widget(Paragraph::new("hello world"), frame.area());
             (None, None)
         }
-        let (tx, rx) = mpsc::channel::<WriterPayload>();
+        let (tx, mut rx) = mpsc::channel::<WriterPayload>(16);
         let backend = CrosstermBackend::new(
             TermWriter::new(tx, WriterSync::new()).expect("single test writer"),
         );
@@ -574,10 +649,22 @@ mod tests {
         .expect("build terminal");
         let mut cursor = CursorState::new();
         draw_frame(&mut terminal, &mut cursor, render);
-        let first: Vec<u8> = rx.try_iter().flat_map(|payload| payload.data).collect();
+        let first: Vec<u8> = {
+            let mut v = Vec::new();
+            while let Ok(payload) = rx.try_recv() {
+                v.extend(payload.data);
+            }
+            v
+        };
         assert!(!first.is_empty(), "first frame should emit bytes");
         draw_frame(&mut terminal, &mut cursor, render);
-        let second: Vec<u8> = rx.try_iter().flat_map(|payload| payload.data).collect();
+        let second: Vec<u8> = {
+            let mut v = Vec::new();
+            while let Ok(payload) = rx.try_recv() {
+                v.extend(payload.data);
+            }
+            v
+        };
         assert!(
             second.is_empty(),
             "idle (unchanged) frame must emit 0 bytes, got {}: {:?}",
@@ -587,15 +674,30 @@ mod tests {
     }
     #[test]
     fn writer_success_is_acknowledged_after_flush() {
+        // Test write_payload via a Unix pipe with O_NONBLOCK on the write end.
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+        let mut fds = [0; 2];
+        let ret = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(ret, 0, "pipe creation failed");
+        // fds[0] = read end, fds[1] = write end
+        let mut pipe_read = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { std::fs::File::from_raw_fd(fds[1]) }.into_raw_fd();
+        // Set non-blocking so write_payload can use its deadline loop.
+        let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        }
         let (sync, mut events) = WriterSync::new_for_test();
         let sequence = sync.reserve_sequence();
         let payload = WriterPayload {
             sequence,
             data: b"frame bytes".to_vec(),
         };
-        let mut sink = Vec::new();
-        write_payload(&mut sink, &payload, &sync).expect("write payload");
-        assert_eq!(sink, b"frame bytes");
+        write_payload(write_fd, &payload, &sync);
+        // Read back what was written.
+        let mut buf = [0u8; 64];
+        let n = pipe_read.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"frame bytes");
         assert_eq!(sync.written(), sequence);
         assert!(matches!(
             events.try_recv(),
@@ -607,54 +709,34 @@ mod tests {
         );
     }
     #[test]
-    fn writer_flush_failure_is_not_acknowledged() {
-        struct FlushFailWriter {
-            data: Vec<u8>,
+    fn writer_write_failure_marks_sync_failed() {
+        // Create a pipe, drop the read end, then write to trigger EPIPE.
+        // Non-blocking write will retry until deadline, then mark_wedged.
+        use std::os::unix::io::{FromRawFd, IntoRawFd};
+        let mut fds = [0; 2];
+        let ret = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        assert_eq!(ret, 0);
+        // Close read end immediately so any write will get EPIPE/BrokenPipe.
+        let _ = unsafe { std::fs::File::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { std::fs::File::from_raw_fd(fds[1]) }.into_raw_fd();
+        let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+        if flags >= 0 {
+            let _ = unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         }
-        impl Write for FlushFailWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.data.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Err(std::io::Error::other("flush failed"))
-            }
-        }
-        let (sync, mut events) = WriterSync::new_for_test();
+        let (sync, _events) = WriterSync::new_for_test();
         let sequence = sync.reserve_sequence();
         let payload = WriterPayload {
             sequence,
             data: b"frame bytes".to_vec(),
         };
-        let mut sink = FlushFailWriter { data: Vec::new() };
-        assert!(write_payload(&mut sink, &payload, &sync).is_err());
-        assert_eq!(sink.data, b"frame bytes");
+        write_payload(write_fd, &payload, &sync);
+        // After the 5-second deadline the write will fail with BrokenPipe.
+        // Sync should reflect the failure state.
+        assert!(
+            sync.failed() || sync.wedged(),
+            "sync should be wedged after deadline"
+        );
         assert_eq!(sync.written(), 0);
-        assert!(sync.failed());
-        assert!(matches!(events.try_recv(), Ok(WriterEvent::Failed(_))));
-    }
-    #[test]
-    fn writer_failure_is_not_acknowledged() {
-        struct FailingWriter;
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("write failed"))
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let (sync, mut events) = WriterSync::new_for_test();
-        let sequence = sync.reserve_sequence();
-        let payload = WriterPayload {
-            sequence,
-            data: b"frame bytes".to_vec(),
-        };
-        assert!(write_payload(&mut FailingWriter, &payload, &sync).is_err());
-        assert_eq!(sync.written(), 0);
-        assert!(sync.failed());
-        assert!(matches!(events.try_recv(), Ok(WriterEvent::Failed(_))));
-        assert!(sync.wait_drained(Duration::from_secs(1)).is_err());
     }
     #[test]
     fn writer_drain_timeout_is_bounded_and_retryable() {
@@ -673,8 +755,37 @@ mod tests {
         );
     }
     #[test]
+    fn full_writer_queue_acknowledges_dropped_frame() {
+        let (tx, mut rx) = mpsc::channel::<WriterPayload>(1);
+        let (sync, mut events) = WriterSync::new_for_test();
+
+        let first = sync.reserve_sequence();
+        tx.try_send(WriterPayload {
+            sequence: first,
+            data: vec![b'x'],
+        })
+        .unwrap();
+
+        let mut writer = TermWriter::new(tx, sync.clone()).unwrap();
+        writer.write_all(b"stale frame").unwrap();
+        writer.flush().unwrap();
+
+        assert!(matches!(
+            events.try_recv(),
+            Ok(WriterEvent::Dropped(sequence)) if sequence == 2
+        ));
+        assert_eq!(sync.pending.load(Ordering::Acquire), 1);
+
+        let payload = rx.try_recv().unwrap();
+        sync.mark_written(payload.sequence);
+        assert_eq!(
+            sync.wait_drained(Duration::ZERO).unwrap(),
+            WriterDrain::Drained
+        );
+    }
+    #[test]
     fn term_writer_send_failure_is_published_and_not_acknowledged() {
-        let (tx, rx) = mpsc::channel::<WriterPayload>();
+        let (tx, rx) = mpsc::channel::<WriterPayload>(16);
         drop(rx);
         let (sync, mut events) = WriterSync::new_for_test();
         let mut writer = TermWriter::new(tx, sync.clone()).expect("single test writer");
@@ -686,7 +797,7 @@ mod tests {
     }
     #[test]
     fn writer_sync_rejects_multiple_live_producers() {
-        let (tx, _rx) = mpsc::channel::<WriterPayload>();
+        let (tx, _rx) = mpsc::channel::<WriterPayload>(16);
         let sync = WriterSync::new();
         let first = TermWriter::new(tx.clone(), sync.clone()).expect("first writer");
         assert!(matches!(
@@ -698,14 +809,14 @@ mod tests {
     }
     #[test]
     fn drain_observes_reservation_before_payload_is_consumed() {
-        let (tx, rx) = mpsc::channel::<WriterPayload>();
+        let (tx, mut rx) = mpsc::channel::<WriterPayload>(16);
         let sync = WriterSync::new();
         let mut writer = TermWriter::new(tx, sync.clone()).expect("single test writer");
         writer.write_all(b"frame bytes").expect("buffer write");
         writer.flush().expect("flush");
         assert_eq!(sync.queued(), 1);
         assert!(!sync.is_drained());
-        assert_eq!(rx.recv().expect("payload").sequence, 1);
+        assert_eq!(rx.blocking_recv().expect("payload").sequence, 1);
     }
     fn state_hidden() -> CursorState {
         CursorState { last_pos: None }

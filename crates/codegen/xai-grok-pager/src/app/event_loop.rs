@@ -413,7 +413,8 @@ impl Presenter {
 
 fn writer_event_sequence(event: crate::render::draw::WriterEvent) -> std::io::Result<u64> {
     match event {
-        crate::render::draw::WriterEvent::Written(sequence) => Ok(sequence),
+        crate::render::draw::WriterEvent::Written(sequence)
+        | crate::render::draw::WriterEvent::Dropped(sequence) => Ok(sequence),
         crate::render::draw::WriterEvent::Failed(error) => Err(error),
     }
 }
@@ -2994,7 +2995,12 @@ async fn drain_and_process(
 
     // Collect all immediately-available events for paste coalescing.
     let mut raw_events = vec![first];
-    drain_immediate(&mut raw_events, input_rx);
+    // Backspace/delete repeats are deliberately not paste-coalesced because
+    // each one can mutate the prompt. Still, an empty-field key repeat can
+    // produce an unbounded stream of no-op events. Keep one turn bounded so
+    // the event loop can render, process writer acknowledgements, and service
+    // cancellation before consuming the remainder.
+    drain_immediate_limited(&mut raw_events, input_rx, INPUT_EVENT_BATCH_MAX);
 
     // XTVERSION reply removal must precede paste coalescing so reply chars
     // are never folded into a synthetic Paste.
@@ -3129,6 +3135,19 @@ async fn drain_and_process(
             }
             _ => {}
         }
+
+        // Empty ordinary prompts cannot be changed by Backspace/Delete. Drop
+        // that no-op at the event-loop boundary so a terminal key-repeat
+        // stream cannot keep the loop permanently busy. Special input modes,
+        // selections, images, and non-empty prompts use normal handling.
+        if is_empty_prompt_delete_event(ev)
+            && app
+                .active_agent()
+                .is_some_and(|agent| agent.empty_normal_prompt_ignores_delete())
+        {
+            return false;
+        }
+
         // Voice capture chord (Ctrl+Space or F8), handled here before normal
         // routing so the release reaches us and the key never lands as text.
         // Hold-to-talk under Kitty (press records, release stops), else tap
@@ -3261,6 +3280,16 @@ async fn drain_and_process(
     }
 }
 
+fn is_empty_prompt_delete_event(event: &Event) -> bool {
+    let Event::Key(key) = event else {
+        return false;
+    };
+    matches!(
+        key.code,
+        KeyCode::Backspace | KeyCode::Delete | KeyCode::Char('\x08' | '\x7f')
+    ) || (key.code == KeyCode::Char('h') && key.modifiers.contains(KeyModifiers::CONTROL))
+}
+
 // ── Paste coalescing for terminals without bracketed paste ───────────
 
 /// Timeout for the first extension round (detection).  If no event
@@ -3337,6 +3366,21 @@ pub(super) fn drain_immediate(
 ) {
     while let Ok(ev) = input_rx.try_recv() {
         batch.push(ev);
+    }
+}
+
+const INPUT_EVENT_BATCH_MAX: usize = 256;
+
+fn drain_immediate_limited(
+    batch: &mut Vec<TimedInputEvent>,
+    input_rx: &mut tokio::sync::mpsc::UnboundedReceiver<TimedInputEvent>,
+    limit: usize,
+) {
+    while batch.len() < limit {
+        match input_rx.try_recv() {
+            Ok(ev) => batch.push(ev),
+            Err(_) => break,
+        }
     }
 }
 
@@ -4654,6 +4698,54 @@ mod tests {
     fn coalesce_empty_input() {
         let result = coalesce_rapid_keys(vec![]);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn limited_input_drain_leaves_key_repeat_backlog_for_next_turn() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..(INPUT_EVENT_BATCH_MAX + 10) {
+            tx.send(TimedInputEvent::now(Event::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                crossterm::event::KeyModifiers::NONE,
+            ))))
+            .unwrap();
+        }
+
+        let mut batch = vec![TimedInputEvent::now(Event::Key(KeyEvent::new(
+            KeyCode::Backspace,
+            crossterm::event::KeyModifiers::NONE,
+        )))];
+        drain_immediate_limited(&mut batch, &mut rx, INPUT_EVENT_BATCH_MAX);
+
+        assert_eq!(batch.len(), INPUT_EVENT_BATCH_MAX);
+        assert_eq!(rx.len(), 11);
+    }
+
+    #[test]
+    fn empty_prompt_delete_filter_accepts_all_delete_encodings_only() {
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Char('\x08'),
+            KeyCode::Char('\x7f'),
+        ] {
+            assert!(is_empty_prompt_delete_event(&Event::Key(KeyEvent::new(
+                code,
+                crossterm::event::KeyModifiers::NONE,
+            ))));
+        }
+        assert!(is_empty_prompt_delete_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('h'),
+            crossterm::event::KeyModifiers::CONTROL,
+        ))));
+        assert!(!is_empty_prompt_delete_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('h'),
+            crossterm::event::KeyModifiers::NONE,
+        ))));
+        assert!(!is_empty_prompt_delete_event(&Event::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            crossterm::event::KeyModifiers::NONE,
+        ))));
     }
 
     // ── Multi-newline coalescing tests ───────────────────────────────

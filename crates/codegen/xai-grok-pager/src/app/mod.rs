@@ -1433,7 +1433,7 @@ mod tests {
     #[test]
     fn restore_runs_teardown_even_when_writer_failed() {
         use ratatui::{TerminalOptions, Viewport};
-        let (tx, _rx) = std::sync::mpsc::channel::<crate::render::draw::WriterPayload>();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<crate::render::draw::WriterPayload>(16);
         let sync = crate::render::draw::WriterSync::new();
         let backend = CrosstermBackend::new(
             crate::render::draw::TermWriter::new(tx, sync).expect("single test writer"),

@@ -201,17 +201,15 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
     // writer thread (+ NL so ICANON slaves deliver without another key). Paste
     // mashing can spawn multiple workers; fine for a short-lived wrap process.
     {
-        // Set O_NONBLOCK on stdout's fd before locking it. When the outer
-        // terminal's PTY buffer fills (tmux pane full, slow emulator), write()
-        // returns EAGAIN instead of blocking indefinitely — the root cause of
-        // the PTY freeze / deadlock in grok wrap.
+        // This loop also drains the inner PTY. A blocking write to the outer
+        // PTY creates a circular wait when tmux stops accepting output, so
+        // keep the outer fd non-blocking and drop stale output on backpressure.
         #[cfg(unix)]
         {
-            // Use libc::STDOUT_FILENO directly — Stdout doesn't implement AsRawFd.
             let stdout_fd = libc::STDOUT_FILENO;
             let flags = unsafe { libc::fcntl(stdout_fd, libc::F_GETFL) };
             if flags >= 0 {
-                unsafe { libc::fcntl(stdout_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                let _ = unsafe { libc::fcntl(stdout_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
             }
         }
         let mut stdout = std::io::stdout().lock();
@@ -232,26 +230,19 @@ pub(crate) fn run_wrapped_command(program: &str, args: &[String]) -> Result<i32>
                 Ok(n) => {
                     let filtered = filter.feed(&buf[..n]);
                     if !filtered.is_empty() {
-                        // EAGAIN / WouldBlock means the outer PTY buffer is full.
-                        // Retry with bounded spin-loops, then skip the frame.
                         let mut retries = 0;
                         loop {
-                            match stdout.write_all(&filtered) {
-                                Ok(()) => {
-                                    let _ = stdout.flush();
-                                    break;
-                                }
-                                Err(e)
-                                    if e.kind() == std::io::ErrorKind::WouldBlock
-                                        || e.raw_os_error() == Some(libc::EAGAIN) =>
+                            match stdout.write_all(&filtered).and_then(|()| stdout.flush()) {
+                                Ok(()) => break,
+                                Err(error)
+                                    if error.kind() == std::io::ErrorKind::WouldBlock
+                                        || error.raw_os_error() == Some(libc::EAGAIN) =>
                                 {
-                                    if retries < 10 {
-                                        retries += 1;
-                                        std::hint::spin_loop();
-                                    } else {
-                                        // Outer PTY wedged — skip this frame.
+                                    if retries >= 10 {
                                         break;
                                     }
+                                    retries += 1;
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
                                 }
                                 Err(_) => break,
                             }
